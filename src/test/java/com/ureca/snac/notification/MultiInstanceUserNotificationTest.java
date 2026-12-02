@@ -16,6 +16,9 @@ import org.springframework.core.env.Environment;
 import org.springframework.http.server.ServerHttpRequest;
 import org.springframework.messaging.converter.StringMessageConverter;
 import org.springframework.messaging.simp.SimpMessagingTemplate;
+import com.ureca.snac.config.InternalBrokerDestinationInterceptor;
+import org.springframework.messaging.simp.broker.AbstractBrokerMessageHandler;
+import org.springframework.messaging.simp.config.ChannelRegistration;
 import org.springframework.messaging.simp.config.MessageBrokerRegistry;
 import org.springframework.messaging.simp.config.StompBrokerRelayRegistration;
 import org.springframework.messaging.simp.stomp.StompFrameHandler;
@@ -43,6 +46,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 
@@ -59,6 +63,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 class MultiInstanceUserNotificationTest {
 
     private static final int EVENTS = 100;
+    private static final String READY_PREFIX = "ready-";
     private static final String RABBIT_USER = "snac";
     private static final String RABBIT_PASS = "snac-test";
     private static final List<String> REPORT = new ArrayList<>();
@@ -95,6 +100,7 @@ class MultiInstanceUserNotificationTest {
         lines.add("");
         lines.add("- 서버 2대(A, B), 사용자 2명(A에 alice, B에 bob 연결), 사용자별 알림 " + EVENTS + "건");
         lines.add("- 알림을 보내는 서버는 A, B 번갈아 선택 (RabbitMQ 공유 큐를 두 서버가 나눠 소비하는 상황)");
+        lines.add("- Relay 모드에서는 내부 토픽을 구독한 클라이언트가 아무 메시지도 받지 못하는지 함께 확인");
         lines.add("");
         lines.add("| 설정 | 전달 | 전달률 |");
         lines.add("| --- | ---: | ---: |");
@@ -124,15 +130,28 @@ class MultiInstanceUserNotificationTest {
     private double measure(Mode mode) throws Exception {
         try (ConfigurableApplicationContext serverA = startServer(mode);
              ConfigurableApplicationContext serverB = startServer(mode)) {
-            Map<String, Set<String>> received = new ConcurrentHashMap<>();
-            StompSession alice = connect(serverA, "alice", received);
-            StompSession bob = connect(serverB, "bob", received);
-            TimeUnit.MILLISECONDS.sleep(1_500);
+            awaitBrokerAvailable(serverA);
+            awaitBrokerAvailable(serverB);
 
-            SimpMessagingTemplate[] senders = {
-                    serverA.getBean(SimpMessagingTemplate.class),
-                    serverB.getBean(SimpMessagingTemplate.class)
-            };
+            Map<String, Set<String>> received = new ConcurrentHashMap<>();
+            StompSession alice = connect(serverA, "alice", "/user/queue/trade", received);
+            StompSession bob = connect(serverB, "bob", "/user/queue/trade", received);
+            SimpMessagingTemplate templateA = serverA.getBean(SimpMessagingTemplate.class);
+            SimpMessagingTemplate templateB = serverB.getBean(SimpMessagingTemplate.class);
+
+            // 고정 대기 대신, 측정과 구분되는 준비 메시지가 실제로 도착하는지 확인한 뒤 측정한다.
+            awaitReady("alice", templateA, received);
+            awaitReady("bob", templateB, received);
+            if (mode == Mode.BROKER_RELAY_WITH_USER_BROADCAST) {
+                awaitReady("alice", templateB, received);
+                awaitReady("bob", templateA, received);
+            }
+
+            Map<String, Set<String>> eavesdropped = new ConcurrentHashMap<>();
+            StompSession eavesdropper = mode == Mode.SIMPLE_BROKER ? null : connect(serverA, "mallory",
+                    InternalBrokerDestinationInterceptor.UNRESOLVED_USER_DESTINATION, eavesdropped);
+
+            SimpMessagingTemplate[] senders = {templateA, templateB};
             for (int i = 0; i < EVENTS; i++) {
                 SimpMessagingTemplate sender = senders[i % 2];
                 sender.convertAndSendToUser("alice", "/queue/trade", "alice-" + i);
@@ -140,21 +159,52 @@ class MultiInstanceUserNotificationTest {
             }
 
             long deadline = System.currentTimeMillis() + 5_000;
-            while (System.currentTimeMillis() < deadline && total(received) < EVENTS * 2) {
+            while (System.currentTimeMillis() < deadline && measured(received) < EVENTS * 2) {
                 TimeUnit.MILLISECONDS.sleep(100);
             }
             alice.disconnect();
             bob.disconnect();
+            if (eavesdropper != null && eavesdropper.isConnected()) {
+                eavesdropper.disconnect();
+            }
 
-            int delivered = total(received);
+            assertThat(eavesdropped).as("내부 토픽 구독은 차단되어야 한다").isEmpty();
+            int delivered = measured(received);
             double rate = delivered / (double) (EVENTS * 2);
             REPORT.add(String.format("| %s | %d/%d | %.1f%% |", mode.label, delivered, EVENTS * 2, rate * 100));
             return rate;
         }
     }
 
-    private static int total(Map<String, Set<String>> received) {
-        return received.values().stream().mapToInt(Set::size).sum();
+    private static void awaitBrokerAvailable(ConfigurableApplicationContext server) throws InterruptedException {
+        long deadline = System.currentTimeMillis() + 15_000;
+        while (!server.getBeansOfType(AbstractBrokerMessageHandler.class).values().stream()
+                .allMatch(AbstractBrokerMessageHandler::isBrokerAvailable)) {
+            if (System.currentTimeMillis() > deadline) {
+                throw new IllegalStateException("브로커 연결이 준비되지 않았습니다.");
+            }
+            TimeUnit.MILLISECONDS.sleep(100);
+        }
+    }
+
+    private static void awaitReady(String user, SimpMessagingTemplate sender, Map<String, Set<String>> received)
+            throws InterruptedException {
+        String token = READY_PREFIX + UUID.randomUUID();
+        long deadline = System.currentTimeMillis() + 15_000;
+        while (!received.getOrDefault(user, Set.of()).contains(token)) {
+            if (System.currentTimeMillis() > deadline) {
+                throw new IllegalStateException(user + " 준비 메시지가 도착하지 않았습니다.");
+            }
+            sender.convertAndSendToUser(user, "/queue/trade", token);
+            TimeUnit.MILLISECONDS.sleep(200);
+        }
+    }
+
+    private static int measured(Map<String, Set<String>> received) {
+        return (int) received.values().stream()
+                .flatMap(Set::stream)
+                .filter(payload -> !payload.startsWith(READY_PREFIX))
+                .count();
     }
 
     private static ConfigurableApplicationContext startServer(Mode mode) {
@@ -168,7 +218,7 @@ class MultiInstanceUserNotificationTest {
                 .run();
     }
 
-    private static StompSession connect(ConfigurableApplicationContext server, String user,
+    private static StompSession connect(ConfigurableApplicationContext server, String user, String destination,
                                         Map<String, Set<String>> received) throws Exception {
         int port = ((ServletWebServerApplicationContext) server).getWebServer().getPort();
         WebSocketStompClient client = new WebSocketStompClient(new StandardWebSocketClient());
@@ -176,7 +226,7 @@ class MultiInstanceUserNotificationTest {
         StompSession session = client.connectAsync("ws://localhost:" + port + "/ws?user=" + user,
                 new StompSessionHandlerAdapter() {
                 }).get(10, TimeUnit.SECONDS);
-        session.subscribe("/user/queue/trade", new StompFrameHandler() {
+        session.subscribe(destination, new StompFrameHandler() {
             @Override
             public Type getPayloadType(StompHeaders headers) {
                 return String.class;
@@ -225,12 +275,17 @@ class MultiInstanceUserNotificationTest {
                         .setSystemLogin(RABBIT_USER)
                         .setSystemPasscode(RABBIT_PASS);
                 if (mode == Mode.BROKER_RELAY_WITH_USER_BROADCAST) {
-                    relay.setUserDestinationBroadcast("/topic/unresolved-user-destination")
-                            .setUserRegistryBroadcast("/topic/simp-user-registry");
+                    relay.setUserDestinationBroadcast(InternalBrokerDestinationInterceptor.UNRESOLVED_USER_DESTINATION)
+                            .setUserRegistryBroadcast(InternalBrokerDestinationInterceptor.USER_REGISTRY_DESTINATION);
                 }
             }
             registry.setApplicationDestinationPrefixes("/app");
             registry.setUserDestinationPrefix("/user");
+        }
+
+        @Override
+        public void configureClientInboundChannel(ChannelRegistration registration) {
+            registration.interceptors(new InternalBrokerDestinationInterceptor());
         }
 
         @Override
