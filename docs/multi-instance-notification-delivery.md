@@ -24,6 +24,8 @@
 
 - `setUserDestinationBroadcast("/topic/unresolved-user-destination")`: 이 서버에서 해석하지 못한 사용자 메시지를 RabbitMQ 토픽으로 브로드캐스트해, 세션을 가진 서버가 전달한다.
 - `setUserRegistryBroadcast("/topic/simp-user-registry")`: 서버 간 사용자 세션 목록을 공유한다.
+- `InternalBrokerDestinationInterceptor`: 두 토픽에는 다른 사용자의 알림 본문과 세션 정보가 실리므로, 클라이언트의 SUBSCRIBE와 SEND를 차단한다.
+  - 차단하지 않으면 내부 토픽을 구독한 클라이언트가 다른 사용자의 알림을 그대로 받는 것을 테스트로 확인했다.
 
 ## 측정 방법
 
@@ -31,3 +33,5 @@
 - RabbitMQ 3.13 (STOMP 플러그인) Testcontainers, 같은 JVM에 Spring 웹소켓 서버 2대 기동
 - 서버 구성은 `WebConfigRabbitMQ.configureMessageBroker`와 같은 브로커 설정을 모드별로 재현
 - 알림 발송 서버를 A, B로 번갈아 선택해 공유 큐를 두 서버가 나눠 소비하는 상황을 재현
+- 측정 전 Relay 연결 준비와 준비 메시지 수신을 확인해, 고정 대기 없이 전달 경로가 열린 뒤 측정
+- Relay 모드에서는 내부 토픽을 구독한 클라이언트가 아무 메시지도 받지 못하는지 함께 확인
