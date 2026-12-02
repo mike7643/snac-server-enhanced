@@ -50,7 +50,12 @@ public class WebConfigRabbitMQ implements WebSocketMessageBrokerConfigurer {
                 .setClientLogin(stompProps.getClientLogin())
                 .setClientPasscode(stompProps.getClientPasscode())
                 .setSystemLogin(stompProps.getSystemLogin())
-                .setSystemPasscode(stompProps.getSystemPasscode());
+                .setSystemPasscode(stompProps.getSystemPasscode())
+                // 알림은 공유 큐를 소비한 서버에서 convertAndSendToUser로 보내는데, 사용자 세션은 소켓이 붙은 서버만 안다.
+                // 이 서버에서 해석하지 못한 사용자 메시지를 다른 서버로 브로드캐스트해, 세션을 가진 서버가 전달하게 한다.
+                // 두 토픽은 클라이언트가 접근하지 못하도록 InternalBrokerDestinationInterceptor로 막는다.
+                .setUserDestinationBroadcast(InternalBrokerDestinationInterceptor.UNRESOLVED_USER_DESTINATION)
+                .setUserRegistryBroadcast(InternalBrokerDestinationInterceptor.USER_REGISTRY_DESTINATION);
 
         registry.setApplicationDestinationPrefixes("/app");
         registry.setUserDestinationPrefix("/user");
@@ -96,7 +101,7 @@ public class WebConfigRabbitMQ implements WebSocketMessageBrokerConfigurer {
                 }
                 return message;
             }
-        });
+        }, new InternalBrokerDestinationInterceptor());
     }
 
     // STOMP 연결 시에도 HTTP 와 동일하게 액세스 토큰만 허용한다. (refresh/social 토큰, 위변조 토큰 거절)
