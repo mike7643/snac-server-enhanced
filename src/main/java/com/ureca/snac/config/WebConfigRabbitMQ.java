@@ -50,7 +50,11 @@ public class WebConfigRabbitMQ implements WebSocketMessageBrokerConfigurer {
                 .setClientLogin(stompProps.getClientLogin())
                 .setClientPasscode(stompProps.getClientPasscode())
                 .setSystemLogin(stompProps.getSystemLogin())
-                .setSystemPasscode(stompProps.getSystemPasscode());
+                .setSystemPasscode(stompProps.getSystemPasscode())
+                // 알림은 공유 큐를 소비한 서버에서 convertAndSendToUser로 보내는데, 사용자 세션은 소켓이 붙은 서버만 안다.
+                // 이 서버에서 해석하지 못한 사용자 메시지를 다른 서버로 브로드캐스트해, 세션을 가진 서버가 전달하게 한다.
+                .setUserDestinationBroadcast("/topic/unresolved-user-destination")
+                .setUserRegistryBroadcast("/topic/simp-user-registry");
 
         registry.setApplicationDestinationPrefixes("/app");
         registry.setUserDestinationPrefix("/user");
